@@ -10,43 +10,44 @@ import logging
 import base64
 import secrets
 from pydantic import BaseModel, EmailStr
-from typing import Optional
+from typing import Optional, Dict, List, Any
 import uuid
 import bcrypt
 import jwt
+from typing import Final
 from datetime import datetime, timezone, timedelta
 import httpx
 
 # ── Config ────────────────────────────────────────────────────────────────────
 MONGO_URL   = os.environ["MONGO_URL"]
 DB_NAME     = os.environ.get("DB_NAME", "kenya_beauty")
-JWT_SECRET  = os.environ.get("JWT_SECRET", secrets.token_hex(32))
-JWT_ALGO    = "HS256"
+JWT_SECRET: Final[str]  = os.environ.get("JWT_SECRET", secrets.token_hex(32))
+JWT_ALGO: Final[str]    = "HS256"
 
-STRIPE_KEY  = os.environ.get("STRIPE_SECRET_KEY", "sk_test_placeholder")
-STRIPE_WH   = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+STRIPE_KEY: Final[str]  = os.environ.get("STRIPE_SECRET_KEY", "sk_test_placeholder")
+STRIPE_WH: Final[str]   = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 
 # M-Pesa Daraja Sandbox defaults
-MPESA_KEY       = os.environ.get("MPESA_CONSUMER_KEY", "")
-MPESA_SECRET    = os.environ.get("MPESA_CONSUMER_SECRET", "")
-MPESA_SHORTCODE = os.environ.get("MPESA_SHORTCODE", "174379")
-MPESA_PASSKEY   = os.environ.get("MPESA_PASSKEY", "bfb279f9aa9bdbcf158e87dd71a887cd2e0c893059b10f78e6b72ada1ed2c808")
-MPESA_ENV       = os.environ.get("MPESA_ENV", "sandbox")  # sandbox | production
-MPESA_BASE      = "https://sandbox.safaricom.co.ke" if MPESA_ENV == "sandbox" else "https://api.safaricom.co.ke"
+MPESA_KEY: Final[str]       = os.environ.get("MPESA_CONSUMER_KEY", "")
+MPESA_SECRET: Final[str]    = os.environ.get("MPESA_CONSUMER_SECRET", "")
+MPESA_SHORTCODE: Final[str] = os.environ.get("MPESA_SHORTCODE", "174379")
+MPESA_PASSKEY: Final[str]   = os.environ.get("MPESA_PASSKEY", "bfb279f9aa9bdbcf158e87dd71a887cd2e0c893059b10f78e6b72ada1ed2c808")
+MPESA_ENV: Final[str]       = os.environ.get("MPESA_ENV", "sandbox")  # sandbox | production
+MPESA_BASE: Final[str]      = "https://sandbox.safaricom.co.ke" if MPESA_ENV == "sandbox" else "https://api.safaricom.co.ke"
 
-GOOGLE_CLIENT_ID     = os.environ.get("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
-FRONTEND_URL         = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+GOOGLE_CLIENT_ID: Final[str]     = os.environ.get("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET: Final[str]  = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+FRONTEND_URL: Final[str]         = os.environ.get("FRONTEND_URL", "http://localhost:3000")
 
-DELIVERY_ZONES = {
+DELIVERY_ZONES: Dict[str, Dict[str, str | int]] = {
     "nairobi":        {"name": "Within Nairobi",     "fee": 200},
     "outside_nairobi":{"name": "Outside Nairobi",   "fee": 500},
     "rest_of_kenya":  {"name": "Rest of Kenya",      "fee": 800},
 }
 
 # ── Order Status Transitions ──────────────────────────────────────────────────
-VALID_ORDER_STATUSES = ["pending", "processing", "shipped", "delivered", "cancelled"]
-ORDER_STATUS_TRANSITIONS = {
+VALID_ORDER_STATUSES: List[str] = ["pending", "processing", "shipped", "delivered", "cancelled"]
+ORDER_STATUS_TRANSITIONS: Dict[str, List[str]] = {
     "pending":     ["processing", "cancelled"],
     "processing":  ["shipped", "cancelled"],
     "shipped":     ["delivered"],
@@ -57,13 +58,13 @@ ORDER_STATUS_TRANSITIONS = {
 # ── Rate Limiting (in-memory store) ───────────────────────────────────────────
 from collections import defaultdict
 from time import time
-rate_limit_store = defaultdict(list)  # {ip: [timestamp, timestamp, ...]}
+rate_limit_store: defaultdict[str, List[float]] = defaultdict(list)  # {ip: [timestamp, timestamp, ...]}
 RATE_LIMIT_WINDOW = 15 * 60  # 15 minutes
 RATE_LIMIT_MAX_ATTEMPTS = 5  # Max 5 auth attempts per IP per window
 
 # ── DB ────────────────────────────────────────────────────────────────────────
-client = AsyncIOMotorClient(MONGO_URL)
-db     = client[DB_NAME]
+client = AsyncIOMotorClient(MONGO_URL)  # type: ignore
+db = client[DB_NAME]  # type: ignore
 
 # ── App ───────────────────────────────────────────────────────────────────────
 app = FastAPI(title="Kenya Beauty Store API", version="1.0.0")
@@ -142,31 +143,36 @@ def hash_pw(pw: str) -> str:
 def verify_pw(pw: str, hashed: str) -> bool:
     return bcrypt.checkpw(pw.encode(), hashed.encode())
 
+def _create_jwt(payload: dict[str, Any], exp_delta: timedelta) -> str:
+    """Create a signed JWT with standard claims."""
+    token_payload = {**payload, "exp": datetime.now(timezone.utc) + exp_delta} # pyright: ignore[reportUnknownVariableType]
+    return jwt.encode(token_payload, JWT_SECRET, algorithm=JWT_ALGO) # type: ignore
+
 def make_token(user_id: str, email: str, minutes: int = 15) -> str:
-    return jwt.encode(
-        {"sub": user_id, "email": email,
-         "exp": datetime.now(timezone.utc) + timedelta(minutes=minutes), "type": "access"},
-        JWT_SECRET, algorithm=JWT_ALGO
+    return _create_jwt(
+        {"sub": user_id, "email": email, "type": "access"},
+        timedelta(minutes=minutes),
     )
 
 def make_refresh(user_id: str) -> str:
-    return jwt.encode(
-        {"sub": user_id, "exp": datetime.now(timezone.utc) + timedelta(days=7), "type": "refresh"},
-        JWT_SECRET, algorithm=JWT_ALGO
+    return _create_jwt(
+        {"sub": user_id, "type": "refresh"},
+        timedelta(days=7),
     )
 
-async def current_user(request: Request) -> dict:
-    token = request.cookies.get("access_token")
+async def current_user(request: Request) -> Dict[str, Any]:
+    token: Optional[str] = request.cookies.get("access_token")
     if not token:
-        auth = request.headers.get("Authorization", "")
-        token = auth[7:] if auth.startswith("Bearer ") else None
+        auth: str = request.headers.get("Authorization", "").strip()
+        if auth.startswith("Bearer "):
+            token = auth[7:]
     if not token:
         raise HTTPException(401, "Not authenticated")
     try:
-        p = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+        p: Dict[str, Any] = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])  # type: ignore
         if p.get("type") != "access":
             raise HTTPException(401, "Invalid token type")
-        user = await db.users.find_one({"user_id": p["sub"]}, {"_id": 0})
+        user: Optional[Dict[str, Any]] = await db.users.find_one({"user_id": p["sub"]}, {"_id": 0})  # type: ignore
         if not user:
             raise HTTPException(401, "User not found")
         user.pop("password_hash", None)
@@ -176,7 +182,7 @@ async def current_user(request: Request) -> dict:
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Invalid token")
 
-async def optional_user(request: Request) -> Optional[dict]:
+async def optional_user(request: Request) -> Optional[Dict[str, Any]]:
     try:
         return await current_user(request)
     except HTTPException:
@@ -184,9 +190,9 @@ async def optional_user(request: Request) -> Optional[dict]:
 
 def check_rate_limit(request: Request) -> bool:
     """Check if IP has exceeded rate limit for auth attempts. Returns True if allowed."""
-    client_ip = request.client.host if request.client else "unknown"
-    now = time()
-    timestamps = rate_limit_store[client_ip]
+    client_ip: str = request.client.host if request.client else "unknown"
+    now: float = time()
+    timestamps: List[float] = rate_limit_store[client_ip]
     
     # Remove old timestamps outside the window
     timestamps[:] = [t for t in timestamps if now - t < RATE_LIMIT_WINDOW]
@@ -197,8 +203,8 @@ def check_rate_limit(request: Request) -> bool:
     timestamps.append(now)
     return True
 
-async def admin_user(request: Request) -> dict:
-    u = await current_user(request)
+async def admin_user(request: Request) -> Dict[str, Any]:
+    u: Dict[str, Any] = await current_user(request)
     if u.get("role") != "admin":
         raise HTTPException(403, "Admin access required")
     return u
@@ -209,14 +215,14 @@ def session_id(request: Request) -> str:
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 @api.post("/auth/register")
-async def register(body: UserCreate, response: Response, request: Request) -> dict:
+async def register(body: UserCreate, response: Response, request: Request) -> Dict[str, Any]:
     if not check_rate_limit(request):
         raise HTTPException(429, "Too many registration attempts. Try again later.")
     
-    email = body.email.lower()
-    if await db.users.find_one({"email": email}):
+    email: str = body.email.lower()
+    if await db.users.find_one({"email": email}):  # type: ignore
         raise HTTPException(400, "Email already registered")
-    user = {
+    user: Dict[str, Any] = {
         "user_id": f"user_{uuid.uuid4().hex[:12]}",
         "email": email,
         "name": body.name,
@@ -225,103 +231,103 @@ async def register(body: UserCreate, response: Response, request: Request) -> di
         "role": "customer",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    await db.users.insert_one(user)
+    await db.users.insert_one(user)  # type: ignore
     
     # Migrate guest cart to user account
-    sid = request.cookies.get("cart_session_id")
+    sid: str = request.cookies.get("cart_session_id") or ""
     if sid:
-        guest_cart = await db.carts.find_one({"session_id": sid})
+        guest_cart: Optional[Dict[str, Any]] = await db.carts.find_one({"session_id": sid})  # type: ignore
         if guest_cart:
             # Merge with existing user cart if any
-            user_cart = await db.carts.find_one({"user_id": user["user_id"]})
+            user_cart: Optional[Dict[str, Any]] = await db.carts.find_one({"user_id": user["user_id"]})  # type: ignore
             if user_cart:
                 # Merge items: combine quantities for duplicate products
-                existing_items = {item["product_id"]: item for item in user_cart.get("items", [])}
+                existing_items: Dict[str, Any] = {item["product_id"]: item for item in user_cart.get("items", [])}
                 for item in guest_cart.get("items", []):
                     if item["product_id"] in existing_items:
                         existing_items[item["product_id"]]["quantity"] += item["quantity"]
                     else:
                         existing_items[item["product_id"]] = item
-                await db.carts.update_one(
+                await db.carts.update_one(  # type: ignore
                     {"user_id": user["user_id"]},
                     {"$set": {"items": list(existing_items.values()), "updated_at": datetime.now(timezone.utc).isoformat()}}
                 )
             else:
                 # Transfer guest cart to user
-                await db.carts.update_one(
+                await db.carts.update_one(  # type: ignore
                     {"session_id": sid},
                     {"$set": {"user_id": user["user_id"], "session_id": None}}
                 )
             # Clean up old guest carts
-            await db.carts.delete_many({"session_id": sid, "user_id": None})
+            await db.carts.delete_many({"session_id": sid, "user_id": None})  # type: ignore
     
-    access  = make_token(user["user_id"], email)
-    refresh = make_refresh(user["user_id"])
+    access: str = make_token(user["user_id"], email)
+    refresh: str = make_refresh(user["user_id"])
     response.set_cookie("access_token",  access,  httponly=True, samesite="lax", max_age=900,      secure=False)
     response.set_cookie("refresh_token", refresh, httponly=True, samesite="lax", max_age=604800,   secure=False)
     user.pop("password_hash"); user.pop("_id", None)
     return {"user": user, "access_token": access}
 
 @api.post("/auth/login")
-async def login(body: UserLogin, response: Response, request: Request):
+async def login(body: UserLogin, response: Response, request: Request) -> Dict[str, Any]:
     if not check_rate_limit(request):
         raise HTTPException(429, "Too many login attempts. Try again later.")
     
-    email = body.email.lower()
-    user  = await db.users.find_one({"email": email})
+    email: str = body.email.lower()
+    user: Optional[Dict[str, Any]] = await db.users.find_one({"email": email})  # type: ignore
     if not user or not verify_pw(body.password, user.get("password_hash", "")):
         raise HTTPException(401, "Invalid credentials")
     
     # Migrate guest cart to user account on successful login
-    sid = request.cookies.get("cart_session_id")
+    sid: str = request.cookies.get("cart_session_id") or ""
     if sid:
-        guest_cart = await db.carts.find_one({"session_id": sid})
+        guest_cart: Optional[Dict[str, Any]] = await db.carts.find_one({"session_id": sid})  # type: ignore
         if guest_cart:
-            user_cart = await db.carts.find_one({"user_id": user["user_id"]})
+            user_cart: Optional[Dict[str, Any]] = await db.carts.find_one({"user_id": user["user_id"]})  # type: ignore
             if user_cart:
                 # Merge items
-                existing_items = {item["product_id"]: item for item in user_cart.get("items", [])}
+                existing_items: Dict[str, Any] = {item["product_id"]: item for item in user_cart.get("items", [])}
                 for item in guest_cart.get("items", []):
                     if item["product_id"] in existing_items:
                         existing_items[item["product_id"]]["quantity"] += item["quantity"]
                     else:
                         existing_items[item["product_id"]] = item
-                await db.carts.update_one(
+                await db.carts.update_one(  # type: ignore
                     {"user_id": user["user_id"]},
                     {"$set": {"items": list(existing_items.values()), "updated_at": datetime.now(timezone.utc).isoformat()}}
                 )
             else:
                 # Transfer guest cart to user
-                await db.carts.update_one(
+                await db.carts.update_one(  # type: ignore
                     {"session_id": sid},
                     {"$set": {"user_id": user["user_id"], "session_id": None}}
                 )
-            await db.carts.delete_many({"session_id": sid, "user_id": None})
+            await db.carts.delete_many({"session_id": sid, "user_id": None})  # type: ignore
     
-    access  = make_token(user["user_id"], email)
-    refresh = make_refresh(user["user_id"])
+    access: str = make_token(user["user_id"], email)
+    refresh: str = make_refresh(user["user_id"])
     response.set_cookie("access_token",  access,  httponly=True, samesite="lax", max_age=900)
     response.set_cookie("refresh_token", refresh, httponly=True, samesite="lax", max_age=604800)
     user.pop("password_hash"); user.pop("_id", None)
     return {"user": user, "access_token": access}
 
 @api.post("/auth/logout")
-async def logout(response: Response):
+async def logout(response: Response) -> Dict[str, Any]:
     response.delete_cookie("access_token")
     response.delete_cookie("refresh_token")
     return {"message": "Logged out"}
 
 @api.get("/auth/me")
-async def me(request: Request):
+async def me(request: Request) -> Dict[str, Any]:
     return await current_user(request)
 
 @api.post("/auth/refresh")
-async def refresh_token(request: Request, response: Response):
+async def refresh_token(request: Request, response: Response) -> Dict[str, Any]:
     token = request.cookies.get("refresh_token")
     if not token:
         raise HTTPException(401, "No refresh token")
     try:
-        p = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+        p: Dict[str, Any] = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
         if p.get("type") != "refresh":
             raise HTTPException(401, "Invalid token")
         user = await db.users.find_one({"user_id": p["sub"]}, {"_id": 0})
@@ -393,8 +399,8 @@ async def list_products(
     search: Optional[str] = None,
     skip: int = 0,
     limit: int = 50,
-):
-    q: dict = {}
+) -> List[Dict[str, Any]]:
+    q: Dict[str, Any] = {}
     if category:
         q["category"] = category
     if featured is not None:
@@ -408,16 +414,16 @@ async def list_products(
     return items
 
 @api.get("/products/{product_id}")
-async def get_product(product_id: str) -> dict:
-    p = await db.products.find_one({"product_id": product_id}, {"_id": 0})
+async def get_product(product_id: str) -> Dict[str, Any]:
+    p: Optional[Dict[str, Any]] = await db.products.find_one({"product_id": product_id}, {"_id": 0})
     if not p:
         raise HTTPException(404, "Product not found")
     return p
 
 # ── Cart ──────────────────────────────────────────────────────────────────────
-async def _get_or_create_cart(user_id: Optional[str], sid: str) -> dict:
-    q = {"user_id": user_id} if user_id else {"session_id": sid}
-    cart = await db.carts.find_one(q, {"_id": 0})
+async def _get_or_create_cart(user_id: Optional[str], sid: str) -> Dict[str, Any]:
+    q: Dict[str, Any] = {"user_id": user_id} if user_id else {"session_id": sid}
+    cart: Optional[Dict[str, Any]] = await db.carts.find_one(q, {"_id": 0})  # type: ignore
     if not cart:
         cart = {
             "cart_id":   f"cart_{uuid.uuid4().hex[:12]}",
@@ -426,17 +432,17 @@ async def _get_or_create_cart(user_id: Optional[str], sid: str) -> dict:
             "items":     [],
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        await db.carts.insert_one(cart)
+        await db.carts.insert_one(cart)  # type: ignore
         cart.pop("_id", None)
     return cart
 
-async def _enrich_cart(cart: dict) -> dict:
-    total = 0.0
-    enriched = []
+async def _enrich_cart(cart: Dict[str, Any]) -> Dict[str, Any]:
+    total: float = 0.0
+    enriched: List[Dict[str, Any]] = []
     for item in cart.get("items", []):
-        p = await db.products.find_one({"product_id": item["product_id"]}, {"_id": 0})
+        p: Optional[Dict[str, Any]] = await db.products.find_one({"product_id": item["product_id"]}, {"_id": 0})  # type: ignore
         if p:
-            subtotal = p["price"] * item["quantity"]
+            subtotal: float = p["price"] * item["quantity"]
             total   += subtotal
             enriched.append({**item, "product": p, "subtotal": subtotal})
     cart["items"] = enriched
@@ -444,36 +450,34 @@ async def _enrich_cart(cart: dict) -> dict:
     return cart
 
 @api.get("/cart")
-async def get_cart(request: Request) -> dict:
-    user = await optional_user(request)
-    sid  = session_id(request)
-    cart = await _get_or_create_cart(user["user_id"] if user else None, sid)
-    cart = await _enrich_cart(cart)
-    response = Response(content=cart.__str__())  # placeholder; return proper JSON below
-    return cart
+async def get_cart(request: Request) -> Dict[str, Any]:
+    user: Optional[Dict[str, Any]] = await optional_user(request)
+    sid: str = session_id(request)
+    cart: Dict[str, Any] = await _get_or_create_cart(user["user_id"] if user else None, sid)
+    return await _enrich_cart(cart)
 
 @api.post("/cart/add")
-async def add_to_cart(item: CartItem, request: Request, response: Response) -> dict:
-    user = await optional_user(request)
-    sid  = session_id(request)
-    uid  = user["user_id"] if user else None
-    cart = await _get_or_create_cart(uid, sid)
+async def add_to_cart(item: CartItem, request: Request, response: Response) -> Dict[str, Any]:
+    user: Optional[Dict[str, Any]] = await optional_user(request)
+    sid: str = session_id(request)
+    uid: Optional[str] = user["user_id"] if user else None
+    cart: Dict[str, Any] = await _get_or_create_cart(uid, sid)
 
-    product = await db.products.find_one({"product_id": item.product_id})
+    product: Optional[Dict[str, Any]] = await db.products.find_one({"product_id": item.product_id})  # type: ignore
     if not product:
         raise HTTPException(404, "Product not found")
     if product["stock"] < item.quantity:
         raise HTTPException(400, "Insufficient stock")
 
-    items = cart.get("items", [])
-    existing = next((i for i in items if i["product_id"] == item.product_id), None)
+    items: List[Dict[str, Any]] = cart.get("items", [])
+    existing: Optional[Dict[str, Any]] = next((i for i in items if i["product_id"] == item.product_id), None)
     if existing:
         existing["quantity"] += item.quantity
     else:
         items.append({"product_id": item.product_id, "quantity": item.quantity})
 
-    q = {"user_id": uid} if uid else {"session_id": sid}
-    await db.carts.update_one(q, {"$set": {"items": items, "updated_at": datetime.now(timezone.utc).isoformat()}})
+    q: Dict[str, Any] = {"user_id": uid} if uid else {"session_id": sid}
+    await db.carts.update_one(q, {"$set": {"items": items, "updated_at": datetime.now(timezone.utc).isoformat()}})  # type: ignore
 
     if not request.cookies.get("cart_session_id"):
         response.set_cookie("cart_session_id", sid, samesite="lax", max_age=2592000)
@@ -482,16 +486,16 @@ async def add_to_cart(item: CartItem, request: Request, response: Response) -> d
     return await _enrich_cart(cart)
 
 @api.put("/cart/update/{product_id}")
-async def update_cart(product_id: str, item: CartItem, request: Request) -> dict:
-    user = await optional_user(request)
-    sid  = session_id(request)
-    uid  = user["user_id"] if user else None
-    q    = {"user_id": uid} if uid else {"session_id": sid}
-    cart = await db.carts.find_one(q, {"_id": 0})
+async def update_cart(product_id: str, item: CartItem, request: Request) -> Dict[str, Any]:
+    user: Optional[Dict[str, Any]] = await optional_user(request)
+    sid: str = session_id(request)
+    uid: Optional[str] = user["user_id"] if user else None
+    q: Dict[str, Any] = {"user_id": uid} if uid else {"session_id": sid}
+    cart: Optional[Dict[str, Any]] = await db.carts.find_one(q, {"_id": 0})  # type: ignore
     if not cart:
         raise HTTPException(404, "Cart not found")
 
-    items = cart.get("items", [])
+    items: List[Dict[str, Any]] = cart.get("items", [])
     if item.quantity <= 0:
         items = [i for i in items if i["product_id"] != product_id]
     else:
@@ -500,59 +504,59 @@ async def update_cart(product_id: str, item: CartItem, request: Request) -> dict
                 i["quantity"] = item.quantity
                 break
 
-    await db.carts.update_one(q, {"$set": {"items": items, "updated_at": datetime.now(timezone.utc).isoformat()}})
+    await db.carts.update_one(q, {"$set": {"items": items, "updated_at": datetime.now(timezone.utc).isoformat()}})  # type: ignore
     cart["items"] = items
     return await _enrich_cart(cart)
 
 @api.delete("/cart/remove/{product_id}")
-async def remove_from_cart(product_id: str, request: Request) -> dict:
-    user = await optional_user(request)
-    sid  = session_id(request)
-    uid  = user["user_id"] if user else None
-    q    = {"user_id": uid} if uid else {"session_id": sid}
-    cart = await db.carts.find_one(q, {"_id": 0})
+async def remove_from_cart(product_id: str, request: Request) -> Dict[str, Any]:
+    user: Optional[Dict[str, Any]] = await optional_user(request)
+    sid: str = session_id(request)
+    uid: Optional[str] = user["user_id"] if user else None
+    q: Dict[str, Any] = {"user_id": uid} if uid else {"session_id": sid}
+    cart: Optional[Dict[str, Any]] = await db.carts.find_one(q, {"_id": 0})  # type: ignore
     if not cart:
         raise HTTPException(404, "Cart not found")
 
-    items = [i for i in cart.get("items", []) if i["product_id"] != product_id]
-    await db.carts.update_one(q, {"$set": {"items": items, "updated_at": datetime.now(timezone.utc).isoformat()}})
+    items: List[Dict[str, Any]] = [i for i in cart.get("items", []) if i["product_id"] != product_id]
+    await db.carts.update_one(q, {"$set": {"items": items, "updated_at": datetime.now(timezone.utc).isoformat()}})  # type: ignore
     cart["items"] = items
     return await _enrich_cart(cart)
 
 @api.delete("/cart/clear")
-async def clear_cart(request: Request) -> dict:
-    user = await optional_user(request)
-    sid  = session_id(request)
-    uid  = user["user_id"] if user else None
-    q    = {"user_id": uid} if uid else {"session_id": sid}
-    await db.carts.update_one(q, {"$set": {"items": [], "updated_at": datetime.now(timezone.utc).isoformat()}})
+async def clear_cart(request: Request) -> Dict[str, Any]:
+    user: Optional[Dict[str, Any]] = await optional_user(request)
+    sid: str = session_id(request)
+    uid: Optional[str] = user["user_id"] if user else None
+    q: Dict[str, Any] = {"user_id": uid} if uid else {"session_id": sid}
+    await db.carts.update_one(q, {"$set": {"items": [], "updated_at": datetime.now(timezone.utc).isoformat()}})  # type: ignore
     return {"message": "Cart cleared"}
 
 # ── Orders ────────────────────────────────────────────────────────────────────
 @api.post("/orders")
-async def create_order(body: OrderCreate, request: Request) -> dict:
-    user = await optional_user(request)
-    sid  = session_id(request)
-    uid  = user["user_id"] if user else None
-    q    = {"user_id": uid} if uid else {"session_id": sid}
-    cart = await db.carts.find_one(q, {"_id": 0})
+async def create_order(body: OrderCreate, request: Request) -> Dict[str, Any]:
+    user: Optional[Dict[str, Any]] = await optional_user(request)
+    sid: str = session_id(request)
+    uid: Optional[str] = user["user_id"] if user else None
+    q: Dict[str, Any] = {"user_id": uid} if uid else {"session_id": sid}
+    cart: Optional[Dict[str, Any]] = await db.carts.find_one(q, {"_id": 0})  # type: ignore
 
     if not cart or not cart.get("items"):
         raise HTTPException(400, "Cart is empty")
 
-    zone_info = DELIVERY_ZONES.get(body.delivery.zone)
+    zone_info: Optional[Dict[str, str | int]] = DELIVERY_ZONES.get(body.delivery.zone)
     if not zone_info:
         raise HTTPException(400, "Invalid delivery zone")
 
     # Build order items with snapshot prices
-    order_items = []
-    subtotal = 0.0
+    order_items: List[Dict[str, Any]] = []
+    subtotal: float = 0.0
     for ci in cart["items"]:
-        p = await db.products.find_one({"product_id": ci["product_id"]}, {"_id": 0})
+        p: Optional[Dict[str, Any]] = await db.products.find_one({"product_id": ci["product_id"]}, {"_id": 0})  # type: ignore
         if not p:
             continue
-        qty       = ci["quantity"]
-        item_total = p["price"] * qty
+        qty: int = ci["quantity"]
+        item_total: float = p["price"] * qty
         subtotal  += item_total
         order_items.append({
             "product_id":  p["product_id"],
@@ -563,10 +567,10 @@ async def create_order(body: OrderCreate, request: Request) -> dict:
             "item_total":  item_total,
         })
 
-    delivery_fee = zone_info["fee"]
-    total = subtotal + delivery_fee
+    delivery_fee: int | float = zone_info["fee"]
+    total: float = subtotal + delivery_fee
 
-    order = {
+    order: Dict[str, Any] = {
         "order_id":      f"order_{uuid.uuid4().hex[:12]}",
         "user_id":       uid,
         "items":         order_items,
@@ -591,13 +595,13 @@ async def create_order(body: OrderCreate, request: Request) -> dict:
     return order
 
 @api.get("/orders")
-async def list_orders(request: Request) -> list:
+async def list_orders(request: Request) -> List[Dict[str, Any]]:
     user = await current_user(request)
     orders = await db.orders.find({"user_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1).to_list(100)
     return orders
 
 @api.get("/orders/{order_id}")
-async def get_order(order_id: str, request: Request) -> dict:
+async def get_order(order_id: str, request: Request) -> Dict[str, Any]:
     user  = await optional_user(request)
     q     = {"order_id": order_id}
     if user and user.get("role") != "admin":
@@ -619,7 +623,7 @@ async def _mpesa_access_token() -> str:
     return r.json()["access_token"]
 
 @api.post("/payments/mpesa/initiate")
-async def mpesa_initiate(body: MpesaRequest, request: Request) -> dict:
+async def mpesa_initiate(body: MpesaRequest, request: Request) -> Dict[str, Any]:
     order = await db.orders.find_one({"order_id": body.order_id}, {"_id": 0})
     if not order:
         raise HTTPException(404, "Order not found")
@@ -672,9 +676,9 @@ async def mpesa_initiate(body: MpesaRequest, request: Request) -> dict:
     return data
 
 @api.post("/payments/mpesa/callback")
-async def mpesa_callback(request: Request) -> dict:
-    body = await request.json()
-    result = body.get("Body", {}).get("stkCallback", {})
+async def mpesa_callback(request: Request) -> Dict[str, Any]:
+    body: Dict[str, Any] = await request.json()
+    result: Dict[str, Any] = body.get("Body", {}).get("stkCallback", {})
     checkout_id = result.get("CheckoutRequestID")
     code        = result.get("ResultCode")
     metadata    = result.get("CallbackMetadata", {})
@@ -705,7 +709,7 @@ async def mpesa_callback(request: Request) -> dict:
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 @api.get("/payments/mpesa/status/{order_id}")
-async def mpesa_status(order_id: str) -> dict:
+async def mpesa_status(order_id: str) -> Dict[str, Any]:
     order = await db.orders.find_one({"order_id": order_id}, {"_id": 0})
     if not order:
         raise HTTPException(404, "Order not found")
@@ -713,7 +717,7 @@ async def mpesa_status(order_id: str) -> dict:
 
 # ── Payments — Stripe ─────────────────────────────────────────────────────────
 @api.post("/payments/stripe/create-session")
-async def stripe_create(body: StripeRequest) -> dict:
+async def stripe_create(body: StripeRequest) -> Dict[str, Any]:
     import stripe
     stripe.api_key = STRIPE_KEY
 
@@ -721,7 +725,7 @@ async def stripe_create(body: StripeRequest) -> dict:
     if not order:
         raise HTTPException(404, "Order not found")
 
-    line_items = [
+    line_items: List[Dict[str, Any]] = [
         {
             "price_data": {
                 "currency": "kes",
@@ -756,7 +760,7 @@ async def stripe_create(body: StripeRequest) -> dict:
     return {"url": session.url, "session_id": session.id}
 
 @api.get("/payments/stripe/status/{session_id}")
-async def stripe_status(session_id: str) -> dict:
+async def stripe_status(session_id: str) -> Dict[str, Any]:
     import stripe
     stripe.api_key = STRIPE_KEY
     session = stripe.checkout.Session.retrieve(session_id)
@@ -779,7 +783,7 @@ async def stripe_status(session_id: str) -> dict:
 
 # ── Admin ─────────────────────────────────────────────────────────────────────
 @api.get("/admin/stats")
-async def admin_stats(request: Request) -> dict:
+async def admin_stats(request: Request) -> Dict[str, Any]:
     await admin_user(request)
     total_orders    = await db.orders.count_documents({})
     total_revenue   = 0.0
@@ -798,7 +802,7 @@ async def admin_stats(request: Request) -> dict:
     }
 
 @api.get("/admin/orders")
-async def admin_orders(request: Request, status: Optional[str] = None, skip: int = 0, limit: int = 50) -> list:
+async def admin_orders(request: Request, status: Optional[str] = None, skip: int = 0, limit: int = 50) -> List[Dict[str, Any]]:
     await admin_user(request)
     q = {}
     if status and status != "all":
@@ -830,12 +834,12 @@ async def admin_update_order(order_id: str, body: OrderStatusUpdate, request: Re
     return {"message": "Status updated"}
 
 @api.get("/admin/products")
-async def admin_products(request: Request) -> list:
+async def admin_products(request: Request) -> List[Dict[str, Any]]:
     await admin_user(request)
     return await db.products.find({}, {"_id": 0}).to_list(500)
 
 @api.post("/admin/products")
-async def admin_create_product(body: ProductCreate, request: Request) -> dict:
+async def admin_create_product(body: ProductCreate, request: Request) -> Dict[str, Any]:
     await admin_user(request)
     product = {
         "product_id":  f"prod_{uuid.uuid4().hex[:12]}",
@@ -847,7 +851,7 @@ async def admin_create_product(body: ProductCreate, request: Request) -> dict:
     return product
 
 @api.put("/admin/products/{product_id}")
-async def admin_update_product(product_id: str, body: ProductUpdate, request: Request) -> dict:
+async def admin_update_product(product_id: str, body: ProductUpdate, request: Request) -> Dict[str, Any]:
     await admin_user(request)
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     if not updates:
@@ -858,7 +862,7 @@ async def admin_update_product(product_id: str, body: ProductUpdate, request: Re
     return await db.products.find_one({"product_id": product_id}, {"_id": 0})
 
 @api.delete("/admin/products/{product_id}")
-async def admin_delete_product(product_id: str, request: Request) -> dict:
+async def admin_delete_product(product_id: str, request: Request) -> Dict[str, Any]:
     await admin_user(request)
     r = await db.products.delete_one({"product_id": product_id})
     if r.deleted_count == 0:
@@ -866,14 +870,14 @@ async def admin_delete_product(product_id: str, request: Request) -> dict:
     return {"message": "Product deleted"}
 
 @api.get("/admin/customers")
-async def admin_customers(request: Request) -> list:
+async def admin_customers(request: Request) -> List[Dict[str, Any]]:
     await admin_user(request)
     users = await db.users.find({"role": "customer"}, {"_id": 0, "password_hash": 0}).to_list(500)
     return users
 
 # ── Delivery Zones ────────────────────────────────────────────────────────────
 @api.get("/delivery-zones")
-async def get_delivery_zones() -> list:
+async def get_delivery_zones() -> List[Dict[str, Any]]:
     return [{"id": k, **v} for k, v in DELIVERY_ZONES.items()]
 
 # ── Startup Seed ──────────────────────────────────────────────────────────────
